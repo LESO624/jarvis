@@ -144,4 +144,24 @@ console.log('skills ok');
   console.log('skills install tests: passed');
 }
 assert.equal(K.SKILLS_DIR, path.join(TMP, 'Jarvis', 'Skills'), 'skills sit in the visible Jarvis folder, beside Agents');
+
+// Lookup works for both non-slugged folder names (spaces/capitals) and normalized slugs, plus frontmatter names.
+{
+  const spacedDir = path.join(K.SKILLS_DIR, 'Chess Skill');
+  fs.mkdirSync(spacedDir, { recursive: true });
+  fs.writeFileSync(path.join(spacedDir, 'SKILL.md'), '---\nname: "Nexus Chess Master"\ndescription: "Play bot chess carefully."\n---\n\nVerify moves.');
+  assert.equal(K.readSkill('Chess Skill')?.name, 'Nexus Chess Master', 'verbatim folder name with space resolves');
+  assert.equal(K.readSkill('chess-skill')?.name, 'Nexus Chess Master', 'normalized slug resolves spaced folder');
+  assert.equal(K.readSkill('Nexus Chess Master')?.description, 'Play bot chess carefully.', 'frontmatter name resolves');
+  assert.equal(K.readSkill('../Chess Skill'), null, 'traversal stays blocked');
+  fs.rmSync(spacedDir, { recursive: true, force: true });
+
+  const slugDir = path.join(K.SKILLS_DIR, 'chess-skill');
+  fs.mkdirSync(slugDir, { recursive: true });
+  fs.writeFileSync(path.join(slugDir, 'SKILL.md'), '---\nname: "Nexus Chess Master"\ndescription: "Play bot chess carefully."\n---\n\nVerify moves.');
+  assert.equal(K.readSkill('chess-skill')?.slug, 'chess-skill', 'slug folder resolves by slug');
+  assert.equal(K.readSkill('Chess Skill')?.slug, 'chess-skill', 'slug folder resolves by spaced title');
+  assert.equal(K.readSkill('Nexus Chess Master')?.slug, 'chess-skill', 'slug folder resolves by frontmatter name');
+  fs.rmSync(slugDir, { recursive: true, force: true });
+}
 console.log('skills folder tests: passed');

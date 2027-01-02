@@ -95,13 +95,30 @@ function extraByFolder(name) {
   try { const st = statSync(file); if (!st.isFile() || st.size > MAX_SKILL_MD) return null; } catch { return null; }
   return { slug: folder, path: file, readonly: true };
 }
-// Where a skill is: their own of that slug, else the second brain's folder of that name, else the index's.
+// Where a skill is: their own of that slug or folder name, the second brain's folder of that name, else the index (exact or normalized slug/name).
+function ownFile(name) {
+  const root = path.resolve(SKILLS_DIR), file = path.resolve(root, name, 'SKILL.md');
+  return file.startsWith(root + path.sep) && existsSync(file) ? file : null;
+}
 function locate(name) {
   if (badName(name)) return null;
-  const slug = slugOf(name);
+  const raw = String(name ?? '').trim();
+  const slug = slugOf(raw);
   if (!slug) return null;
-  if (existsSync(fileOf(slug))) return { slug, path: fileOf(slug) };
-  return extraByFolder(name) ?? findSkill(slug);
+  const slugFile = ownFile(slug);
+  if (slugFile) return { slug, path: slugFile };
+  const exact = findSkill(slug) ?? findSkill(raw);
+  if (exact) return exact;
+  if (raw !== slug) {
+    const rawFile = ownFile(raw);
+    if (rawFile) {
+      const match = listSkills().find((s) => !s.readonly && path.resolve(s.path).toLowerCase() === path.resolve(rawFile).toLowerCase());
+      return match ? { slug: match.slug, path: match.path } : { slug: raw, path: rawFile };
+    }
+  }
+  const extra = extraByFolder(raw);
+  if (extra) return extra;
+  return listSkills().find((s) => slugOf(s.slug) === slug || slugOf(s.name) === slug) ?? null;
 }
 
 /** One skill by name, slug or (the second brain's) folder name, with its steps; null when there's none. */
