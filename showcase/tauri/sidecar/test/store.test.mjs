@@ -49,8 +49,19 @@ assert.equal((await S.loadLatestSession()).id, s.id, 'a conversation quiet for d
 }
 // Regression: a reply still running when the app restarted (an update) wasn't saved.
 {
-  const side = fs.readFileSync(new URL('../sidekick.mjs', import.meta.url), 'utf8'), close = side.slice(side.indexOf(".on('close', () => {"));
-  assert.ok(/if \(busy\) syncSession\(\);[\s\S]*flushWrites\(\)/.test(close.slice(0, 400)), 'closing saves a running reply before flushing');
+  const side = fs.readFileSync(new URL('../sidekick.mjs', import.meta.url), 'utf8');
+  const marker = ".on('close', () => {";
+  const start = side.indexOf(marker);
+  assert.ok(start >= 0, 'close handler found');
+  let depth = 1, i = start + marker.length;
+  for (; i < side.length && depth > 0; i++) {
+    if (side[i] === '{') depth++;
+    else if (side[i] === '}') depth--;
+  }
+  assert.equal(depth, 0, 'close handler closing brace found');
+  assert.equal(side.slice(i, i + 2), ');', 'close handler ends with });');
+  const close = side.slice(start, i + 2);
+  assert.ok(/if \(busy\) syncSession\(\);[\s\S]*flushWrites\(\)/.test(close), 'closing saves a running reply before flushing');
 }
 
 // corrupt newest session → skipped, kept aside, older one still loads
