@@ -107,6 +107,8 @@ function locate(name) {
   if (!slug) return null;
   const slugFile = ownFile(slug);
   if (slugFile) return { slug, path: slugFile };
+  const extra = extraByFolder(raw);
+  if (extra) return extra;
   const exact = findSkill(slug) ?? findSkill(raw);
   if (exact) return exact;
   if (raw !== slug) {
@@ -116,8 +118,6 @@ function locate(name) {
       return match ? { slug: match.slug, path: match.path } : { slug: raw, path: rawFile };
     }
   }
-  const extra = extraByFolder(raw);
-  if (extra) return extra;
   return listSkills().find((s) => slugOf(s.slug) === slug || slugOf(s.name) === slug) ?? null;
 }
 
