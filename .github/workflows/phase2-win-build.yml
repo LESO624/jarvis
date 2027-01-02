@@ -1,0 +1,153 @@
+# Artifact-only Windows x64 NSIS packaging verification for Phase 2 (Stages A-F).
+# Does NOT create, update, or publish GitHub Releases. Requires no repository secrets.
+name: Phase 2 Windows Build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+        working-directory: showcase/tauri
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: showcase/tauri/sidecar/package-lock.json
+
+      - name: Install sidecar dependencies
+        working-directory: showcase/tauri/sidecar
+        run: npm ci
+
+      - name: Test sidecar
+        working-directory: showcase/tauri/sidecar
+        run: npm test
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            showcase/tauri/src-tauri -> target
+            showcase/tauri/src-tauri/voice-win -> target
+            showcase/tauri/src-tauri/hands-win -> target
+          key: x86_64-pc-windows-msvc
+
+      - name: Install the Tauri CLI
+        run: cargo install tauri-cli --version "^2" --locked
+
+      # Same hash-verified NSIS prefetch procedure as release.yml, without silent fallback.
+      - name: Prefetch NSIS for the Windows installer
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:LOCALAPPDATA 'tauri'; $tmp = Join-Path $env:RUNNER_TEMP 'nsis'
+          New-Item -ItemType Directory -Force $dir, $tmp | Out-Null
+          gh release download nsis-3.13 -R tauri-apps/binary-releases -p nsis-3.13.zip -D $tmp --clobber
+          if ($LASTEXITCODE) { throw 'NSIS download failed' }
+          gh release download nsis_tauri_utils-v0.5.3 -R tauri-apps/nsis-tauri-utils -p nsis_tauri_utils.dll -D $tmp --clobber
+          if ($LASTEXITCODE) { throw 'nsis_tauri_utils download failed' }
+          if ((Get-FileHash (Join-Path $tmp 'nsis-3.13.zip') -Algorithm SHA1).Hash -ne 'DB14F8AF2EA346B786C6AE19343F61AAF5E09B8E') { throw 'NSIS hash mismatch' }
+          if ((Get-FileHash (Join-Path $tmp 'nsis_tauri_utils.dll') -Algorithm SHA1).Hash -ne '75197FEE3C6A814FE035788D1C34EAD39349B860') { throw 'nsis_tauri_utils hash mismatch' }
+          Remove-Item -Recurse -Force (Join-Path $dir 'NSIS'), (Join-Path $dir 'nsis-3.13') -ErrorAction SilentlyContinue
+          Expand-Archive (Join-Path $tmp 'nsis-3.13.zip') -DestinationPath $dir
+          Rename-Item (Join-Path $dir 'nsis-3.13') 'NSIS'
+          $add = Join-Path $dir 'NSIS/Plugins/x86-unicode/additional'
+          New-Item -ItemType Directory -Force $add | Out-Null
+          Copy-Item (Join-Path $tmp 'nsis_tauri_utils.dll') $add
+          Write-Host "NSIS ready in $dir"
+
+      - name: Build Windows NSIS installer
+        env:
+          TAURI_BUNDLES: nsis
+        run: TAURI_BUNDLES=nsis ./build.sh release --target x86_64-pc-windows-msvc
+
+      - name: Verify packaged PiP, panel, and sidecar files
+        shell: pwsh
+        run: |
+          $required = @(
+            'dist/panel/index.html',
+            'dist/panel/panel.js',
+            'dist/panel/pip.html',
+            'dist/panel/pip.css',
+            'dist/panel/pip.js',
+            'sidecar/dist/sidekick.mjs',
+            'sidecar/dist/agentrun.mjs',
+            'src-tauri/binaries/jarvis-voice-x86_64-pc-windows-msvc.exe',
+            'src-tauri/binaries/jarvis-hands-x86_64-pc-windows-msvc.exe',
+            'src-tauri/vcruntime/msvcp140.dll',
+            'src-tauri/vcruntime/msvcp140_1.dll',
+            'src-tauri/vcruntime/vcruntime140.dll',
+            'src-tauri/vcruntime/vcruntime140_1.dll'
+          )
+          $missing = $required | Where-Object { -not (Test-Path $_) }
+          if ($missing) { throw "Missing expected packaged files: $($missing -join ', ')" }
+          $setup = Get-ChildItem 'src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $setup) { throw 'No NSIS installer was built' }
+          Write-Host "Verified packaged files and installer: $($setup.FullName) ($($setup.Length) bytes)"
+
+      - name: Smoke test the Windows installer
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem 'src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe' | Select-Object -First 1
+          if (-not $setup) { throw 'No installer was built' }
+          $p = Start-Process -FilePath $setup.FullName -ArgumentList '/S' -Wait -PassThru
+          if ($p.ExitCode) { throw "The installer failed (exit code $($p.ExitCode))" }
+          $app = Get-ChildItem (Join-Path $env:LOCALAPPDATA 'Jarvis'), (Join-Path $env:ProgramFiles 'Jarvis') -Filter jarvis.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $app) { throw 'jarvis.exe is not where the installer puts it' }
+          if ($app.Length -le 0) { throw 'Installed jarvis.exe is empty' }
+          $dir = $app.DirectoryName
+          # Tauri 2 embeds frontendDist (../dist, including panel/pip.{html,css,js}) inside jarvis.exe;
+          # there is no loose panel/ folder in the installed directory. Those assets are verified in dist/panel/ above.
+          "Installed in $dir (jarvis.exe: $($app.Length) bytes; panel/* embedded via frontendDist)"
+          $missing = @('jarvis-node.exe', 'jarvis-voice.exe', 'jarvis-hands.exe', 'sidecar/sidekick.mjs', 'sidecar/agentrun.mjs', 'msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll', 'vcruntime140_1.dll') | Where-Object { -not (Test-Path (Join-Path $dir $_)) }
+          if ($missing) { throw "The installed app is missing: $($missing -join ', ')" }
+          & (Join-Path $dir 'jarvis-hands.exe') --self-test
+          if ($LASTEXITCODE) { throw "The installed hands helper failed its self-test ($LASTEXITCODE)" }
+          $perms = & (Join-Path $dir 'jarvis-voice.exe') --perms
+          if (-not ($perms -match '"type":"perms"')) { throw "The installed voice helper didn't start: $perms" }
+          $data = Join-Path $env:RUNNER_TEMP 'jarvis-installed'
+          New-Item -ItemType Directory -Force $data | Out-Null
+          Set-Content (Join-Path $data 'sidekick.json') '{"onboarded":true,"setupVersion":2,"voice":false}'
+          $env:JARVIS_DATA_DIR = $data
+          $run = Start-Process -FilePath $app.FullName -PassThru
+          $logs = Join-Path $data 'Jarvis/Data/logs'
+          $started = $false
+          for ($i = 0; $i -lt 60; $i++) {
+            Start-Sleep -Seconds 1
+            if ($run.HasExited) { break }
+            if (Get-ChildItem $logs -Filter *.log -ErrorAction SilentlyContinue | Select-String -Pattern ' start ' -Quiet) { $started = $true; break }
+          }
+          $alive = -not $run.HasExited
+          if ($alive) { taskkill /PID $run.Id /T /F | Out-Null }
+          if (-not ($started -and $alive)) {
+            Get-Content (Join-Path $env:USERPROFILE 'Jarvis/Data/logs/sidekick.log') -ErrorAction SilentlyContinue | Select-Object -Last 40
+            throw "The installed Jarvis didn't start its sidecar (started: $started, still running: $alive)"
+          }
+          "The installed Jarvis started its sidecar (pid $($run.Id))"
+
+      - name: Upload Windows installer artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: nexus-phase2-win-x64-setup
+          path: showcase/tauri/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error
+          retention-days: 3
