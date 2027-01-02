@@ -11,6 +11,7 @@
 import { resolveToolSchema } from '@kenkaiiii/gg-ai';
 import { unknownToolMessage } from '@kenkaiiii/gg-agent';
 import { createLive, val } from './live.mjs';
+import { DEFAULT_FUNCTION_RESPONSE_PARTS_FLAG, buildToolImageDispatch } from './live-media.mjs';
 import { SLOW_TOOLS } from './tools.mjs';
 
 export const LIVE_GUIDANCE = `You're in a live voice call: everything you say is heard out loud, the moment you say it, and they can cut in any time. Talk like on the phone: one to three short sentences, plain words, contractions. No markdown, lists, emoji, links, code, file paths, bracketed cues or tags like [happy]: they'd be read aloud. Name the site, file or app instead. Before anything slow (the web, a page, the screen, an app, a command), say a short beat like "On it, one sec." and keep talking with them while it runs. When a result comes back, tell them briefly. Never say you don't know something about them before looking it up with your tools (their second brain, if they have one). Reply in the language they're speaking and keep that one language for the whole call: never switch because a bit of audio was unclear or sounded foreign, only when they clearly switch themselves. If you're not sure, use English.`;
@@ -49,7 +50,7 @@ export const langLine = (code) => {
  * is named in the prompt. Native-audio Live models take their language from the conversation and the system
  * instruction (the Live API guide), so it isn't sent as speechConfig.languageCode.
  */
-export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, speechLang = 'auto', ...liveOpts }) {
+export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, speechLang = 'auto', functionResponseParts = DEFAULT_FUNCTION_RESPONSE_PARTS_FLAG, tagToolImages = false, ...liveOpts }) {
   const running = new Map(); // call id → AbortController
   const held = []; // agent news waiting for a quiet moment
   const quiet = () => live.state === 'listening' && !running.size;
@@ -76,7 +77,7 @@ export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, speech
   async function answer(group) {
     const done = (await Promise.all(group.map(run))).filter(Boolean);
     for (const { id, name, ok, response } of done) emit({ type: 'toolEnd', id, name, ok, output: response.output ?? response.error });
-    if (done.length) live.respond(done.map(({ id, name, response }) => ({ id, name, response })));
+    if (done.length) live.respond(done.map(({ id, name, response, parts }) => (parts ? { id, name, response, parts } : { id, name, response })));
     flush();
   }
 
@@ -86,23 +87,37 @@ export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, speech
     emit({ type: 'tool', id, name, args });
     const cancelled = new Promise((res) => ac.signal.addEventListener('abort', () => res(null), { once: true }));
     const work = (async () => {
-      let response, ok = false;
+      let response, responseParts = null, ok = false;
       try {
         const tool = val(tools).find((t) => t.name === name);
         if (!tool) throw new Error(unknownToolMessage(name, val(tools).map((t) => t.name)));
         const raw = await tool.execute(parse(tool, args), { signal: ac.signal, toolCallId: id });
         const content = typeof raw === 'string' ? raw : raw?.content ?? '';
         const parts = typeof content === 'string' ? [{ type: 'text', text: content }] : content;
-        for (const b of parts) if (b.type === 'image' && !ac.signal.aborted) live.pushImage(b.data, b.mediaType);
+        const images = parts.filter((b) => b.type === 'image');
         const text = parts.filter((b) => b.type === 'text').map((b) => b.text).join('\n');
-        response = { output: text };
+        const dispatch = buildToolImageDispatch({
+          id,
+          name,
+          text,
+          images,
+          source: 'screen',
+          useFunctionResponseParts: !!val(functionResponseParts),
+          tagImages: !!val(tagToolImages),
+        });
+        if (!ac.signal.aborted && dispatch.mode === 'realtime_video_fallback') {
+          if (dispatch.realtimeLabel) live.pushNote(dispatch.realtimeLabel);
+          for (const img of dispatch.realtimeImages) live.pushImage(img.data, img.mimeType);
+        }
+        response = dispatch.functionResponse.response;
+        responseParts = dispatch.functionResponse.parts ?? null;
         ok = true;
       } catch (err) {
         response = { error: err?.message || String(err) };
       }
       running.delete(id);
       if (ac.signal.aborted) flush();
-      return ac.signal.aborted ? null : { id, name, ok, response };
+      return ac.signal.aborted ? null : { id, name, ok, response, parts: responseParts };
     })();
     const r = await Promise.race([work, cancelled]);
     if (!r) emit({ type: 'toolEnd', id, name, ok: false });
@@ -123,5 +138,6 @@ export function createLiveBrain({ emit, tools, system, slow = SLOW_TOOLS, speech
     news(text) { held.push(String(text)); flush(); },
     pushAudio: (pcm) => live.pushAudio(pcm),
     pushImage: (data, mimeType) => live.pushImage(data, mimeType),
+    pushNote: (text) => live.pushNote(text),
   };
 }

@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Nexus Webcam</title>
+<link rel="stylesheet" href="../onboarding/onboarding.css">
+<link rel="stylesheet" href="pip.css">
+</head>
+<body>
+<div class="pip-frame" id="pip-frame">
+  <header class="pip-head" id="pip-drag">
+    <span class="pip-led" id="pip-led" aria-hidden="true"></span>
+    <span class="pip-title">Camera</span>
+    <button class="px btn ghost mini" type="button" id="pip-top" aria-pressed="true" title="Always on top">Pin</button>
+    <button class="px btn ghost mini" type="button" id="pip-close" aria-label="Close webcam preview">×</button>
+  </header>
+  <main class="pip-stage">
+    <img class="pip-img" id="pip-img" alt="Live webcam preview" hidden>
+    <div class="pip-status" id="pip-status">
+      <p class="pip-state" id="pip-state-text">Camera off</p>
+      <p class="pip-detail" id="pip-detail" hidden></p>
+    </div>
+  </main>
+  <footer class="pip-foot">
+    <span class="pip-meta" id="pip-meta">OFF · Not recording</span>
+    <button class="px btn mini" type="button" id="pip-toggle">Turn on</button>
+  </footer>
+</div>
+<script src="pip.js"></script>
+</body>
+</html>

@@ -37,6 +37,9 @@ static SIDEKICK_OVERLAY: Mutex<Option<String>> = Mutex::new(None);
 static ONBOARDING: AtomicBool = AtomicBool::new(false);
 const ONBOARDING_LABEL: &str = "onboarding";
 const PANEL_LABEL: &str = "panel";
+const PIP_LABEL: &str = "webcam-pip";
+const PIP_W: f64 = 320.0;
+const PIP_H: f64 = 236.0;
 /// When the panel last hid because it lost focus: a click on the icon that caused it mustn't reopen it.
 static PANEL_BLURRED: Mutex<Option<Instant>> = Mutex::new(None);
 /// Counts opens, so a close that's still playing its animation can tell it was opened again and stay up.
@@ -118,6 +121,54 @@ fn to_overlays(app: &AppHandle, msg: &Value) {
 fn to_panel(app: &AppHandle, msg: &Value) {
     if let Some(w) = app.get_webview_window(PANEL_LABEL) {
         let _ = w.eval(format!("window.__panel&&__panel({msg})"));
+    }
+}
+
+fn to_pip(app: &AppHandle, msg: &Value) {
+    if let Some(w) = app.get_webview_window(PIP_LABEL) {
+        let _ = w.eval(format!("window.__pip&&__pip({msg})"));
+    }
+}
+
+fn show_pip(app: &AppHandle, always_on_top: bool) {
+    if let Some(w) = app.get_webview_window(PIP_LABEL) {
+        let _ = w.set_always_on_top(always_on_top);
+        let _ = w.show();
+        let _ = w.set_focus();
+        return;
+    }
+    let b = WebviewWindowBuilder::new(app, PIP_LABEL, WebviewUrl::App("panel/pip.html".into()))
+        .title("Nexus Webcam")
+        .inner_size(PIP_W, PIP_H)
+        .resizable(true)
+        .maximizable(false)
+        .decorations(false)
+        .always_on_top(always_on_top)
+        .transparent(true)
+        .shadow(false)
+        .visible(true);
+    match b.build() {
+        Ok(w) => {
+            let app2 = app.clone();
+            w.on_window_event(move |e| {
+                if matches!(e, tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed) {
+                    to_sidecar(&app2, &json!({ "type": "pip_closed", "why": "window" }));
+                }
+            });
+        }
+        Err(e) => eprintln!("webcam-pip failed to open: {e}"),
+    }
+}
+
+fn hide_pip(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window(PIP_LABEL) {
+        let _ = w.hide();
+    }
+}
+
+fn set_pip_always_on_top(app: &AppHandle, on: bool) {
+    if let Some(w) = app.get_webview_window(PIP_LABEL) {
+        let _ = w.set_always_on_top(on);
     }
 }
 
@@ -1772,6 +1823,14 @@ fn handle_sidecar(app: &AppHandle, msg: Value) {
             }
         }
         Some("panel_show") => show_panel(app, None, false),
+        Some("pip") => {
+            if let Some(m) = msg.get("msg") {
+                to_pip(app, m);
+            }
+        }
+        Some("pip_show") => show_pip(app, msg.get("alwaysOnTop").and_then(Value::as_bool).unwrap_or(true)),
+        Some("pip_hide") => hide_pip(app),
+        Some("pip_top") => set_pip_always_on_top(app, msg.get("on").and_then(Value::as_bool).unwrap_or(true)),
         Some("diagnostics") => {
             let app = app.clone();
             thread::spawn(move || to_sidecar(&app, &diagnostics(&app)));
@@ -1990,9 +2049,10 @@ fn main() {
         })
         .build(tauri::generate_context!())
         .expect("failed to run Jarvis")
-        .run(|_, e| {
+        .run(|app, e| {
             if matches!(e, tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit) {
                 sidecar::QUITTING.store(true, Ordering::SeqCst);
+                hide_pip(app);
             }
         });
 }

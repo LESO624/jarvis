@@ -1,0 +1,86 @@
+/* Restrained dark LED-panel Webcam PiP window matching onboarding.css / panel.css. */
+html, body { height: 100%; margin: 0; background: transparent; overflow: hidden; }
+.pip-frame {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background:
+    radial-gradient(circle at 50% 50%, rgba(80, 210, 190, 0.06) 0.9px, transparent 1.3px) 0 0 / 8px 8px,
+    var(--bg);
+  color: var(--ink);
+  border: 1px solid var(--line-hi);
+  box-sizing: border-box;
+}
+.pip-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--line);
+  cursor: move;
+  user-select: none;
+}
+.pip-led { width: 7px; height: 7px; background: var(--line-hi); flex: none; }
+.pip-led.on { background: var(--accent); }
+.pip-led.err { background: var(--danger); }
+.pip-title {
+  flex: 1;
+  font: 700 11px/1.2 var(--mono);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ink-2);
+}
+.pip-head .btn.mini { padding: 3px 6px; font-size: 10px; line-height: 1.1; }
+.pip-head .btn[aria-pressed="true"] { color: var(--accent); border-color: var(--accent); }
+.pip-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  place-items: center;
+  background: #060d0d;
+  overflow: hidden;
+}
+.pip-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.pip-img[hidden] { display: none; }
+.pip-status {
+  padding: 12px;
+  text-align: center;
+  display: grid;
+  gap: 4px;
+}
+.pip-status[hidden] { display: none; }
+.pip-state {
+  margin: 0;
+  font: 700 12px/1.3 var(--mono);
+  color: var(--ink-2);
+}
+.pip-detail {
+  margin: 0;
+  font: 400 11px/1.35 var(--mono);
+  color: var(--ink-3);
+  max-width: 260px;
+}
+.pip-detail.bad { color: var(--danger); }
+.pip-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-top: 1px solid var(--line);
+}
+.pip-meta {
+  flex: 1;
+  min-width: 0;
+  font: 400 10px/1.2 var(--mono);
+  color: var(--ink-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.pip-foot .btn.mini { padding: 4px 8px; font-size: 10px; }

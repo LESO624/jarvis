@@ -36,6 +36,10 @@ import { saveCardImage } from './cardimage.mjs';
 import { cleanWakeName, wakeName } from './wakename.mjs';
 import { DEFAULT_LIVE_MODEL, DEFAULT_VOICE_MODE, cleanVertexProject, liveVoiceOf, resolveLiveBackend, setLiveBackend, setLiveVoice, setVoiceMode, shouldKeepProvider, voiceModeOf } from './voicemode.mjs';
 import { cancelHighlightOpen, createLiveCall, lookAtArea, openForHighlight } from './livecall.mjs';
+import { createCameraSource } from './camera-source.mjs';
+import { createScreenSource } from './screen-source.mjs';
+import { createVisionManager } from './vision-manager.mjs';
+import { createVisionController, wrapCameraForPreview } from './vision-controller.mjs';
 import { listenThenAsk } from './areaask.mjs';
 import { KEY_NAME as SYNC_KEY, MIN_PASSPHRASE, checkFolder, folderReady, merge as syncMerge, newDevice, prepareFolder, readRemotes, suggestFolders, tooMuchGone, writeOwn } from './sync.mjs';
 import { EMOTES, EchoFilter, ReplyStream, ThoughtFilter } from './reply.mjs';
@@ -1516,15 +1520,48 @@ const stir = desk.stir;
 // Live mode (livecall.mjs): a tap of the talk chord opens a Gemini Live call with this same prompt and these same
 // tools; Classic never makes one. The key is the Gemini voice key (or the Model page's Gemini key).
 const liveSystem = () => { const l = livePrompt('', { live: true }); return `${system()}\n\n${l.turn}\n${l.memory}`; };
+// Unified Vision (Stage A + B + F): both Camera and Screen default OFF until explicitly enabled.
+const rawCameraSource = createCameraSource();
+let visionController = null;
+const visionManager = createVisionManager({
+  cameraSource: wrapCameraForPreview(rawCameraSource, {
+    shouldPreview: () => Boolean(visionController?.isPipOpen),
+    onPreviewFrame: (frame) => visionController?.sendPreviewFrame(frame),
+  }),
+  screenSource: createScreenSource(),
+  sink: {
+    isReady: () => liveCall.open,
+    sendLabel: (text) => liveCall.pushNote(text),
+    sendFrame: (data, mimeType) => liveCall.pushImage(data, mimeType),
+  },
+  onStatus: (st) => {
+    logLine('vision_status', { camera: st.camera.state, screen: st.screen.state });
+    if (panelOpen) panel();
+  },
+});
+visionController = createVisionController({
+  visionManager,
+  send,
+  initialPipAlwaysOnTop: config.pipAlwaysOnTop !== false,
+  initialScreenTarget: config.screenTarget || 'screen',
+  onPersist: (patch) => {
+    if (typeof patch.pipAlwaysOnTop === 'boolean') config.pipAlwaysOnTop = patch.pipAlwaysOnTop;
+    if (typeof patch.screenTarget === 'string') config.screenTarget = patch.screenTarget;
+    saveConfig();
+  },
+  onChange: () => { if (panelOpen) panel(); },
+});
 const liveCall = createLiveCall({
   makeBrain: async (emit) => {
     const lb = resolveLiveBackend(config);
     if (!lb.ok) throw Object.assign(new Error(lb.message), { reason: lb.reason });
+    // Keep FunctionResponse.parts OFF by default until verified against Vertex AI Live servers.
+    const useFrParts = config.vertexFunctionResponseParts === true;
     if (lb.backend === 'vertex') {
-      return createLiveBrain({ emit, vertex: vertexLiveOpts(), model: config.liveModel || DEFAULT_LIVE_MODEL, voice: liveVoiceOf(config, geminiVoice()), tools, system: liveSystem, speechLang: speechLangId });
+      return createLiveBrain({ emit, vertex: vertexLiveOpts(), model: config.liveModel || DEFAULT_LIVE_MODEL, voice: liveVoiceOf(config, geminiVoice()), tools, system: liveSystem, speechLang: speechLangId, functionResponseParts: useFrParts, tagToolImages: true });
     }
     const [key] = await voiceKey('gemini').catch(() => [null]);
-    return createLiveBrain({ emit, key, model: config.liveModel || DEFAULT_LIVE_MODEL, voice: liveVoiceOf(config, geminiVoice()), tools, system: liveSystem, speechLang: speechLangId });
+    return createLiveBrain({ emit, key, model: config.liveModel || DEFAULT_LIVE_MODEL, voice: liveVoiceOf(config, geminiVoice()), tools, system: liveSystem, speechLang: speechLangId, functionResponseParts: useFrParts, tagToolImages: true });
   },
   ui, send, ask, anim: (name) => anim(name),
   toClassic: () => switchVoiceMode('classic'),
@@ -1534,6 +1571,10 @@ const liveCall = createLiveCall({
   inkStarted: (id, seg) => ink.started(id, seg),
   // A hung-up call gets the memory pass a Classic conversation gets when it ends (logged as memory, why live_<how>).
   onEnd: (messages, why) => memoryPass({ id: 'live', messages }, `live_${why}`),
+  // Always stop active vision sources & close PiP on any Live session exit (tap, esc, hide, sleep, switch, fail, quit).
+  onClose: (why) => { visionController.shutdown(`live_${why}`).catch((e) => console.error('vision stop', e)); },
+  // Reset source-label/duplicate/pending tracking after an internal WebSocket resumption.
+  onResume: () => { visionManager.resetTracking(); },
 });
 liveCallOpen = () => liveCall.open;
 // news: the agent ids this system turn passes on.
@@ -2427,7 +2468,7 @@ function panelState() {
     commitments: openCommitments().map((c) => ({ id: c.id, text: c.text, due: c.due ?? null, when: c.due ? `${fmtWhen(c.due)}${c.repeat ? ` · repeats ${repeatLabel(c.repeat)}` : ''}` : '', overdue: !!(c.due && c.due < Date.now()), repeat: c.repeat ?? null })),
     look: config.look ?? DEFAULT_LOOK, looks: LOOKS.map(([id, label]) => [id, label]), name: lookName(),
     size: sizeNow(), sizes: SIZES,
-    voiceMode: voiceModeOf(config), ...vertexUiState(), replies: VOICE_ON() ? 'voice' : 'text', tts: tts().id, fishKey: hasVoiceKey('fish'), geminiKey: hasVoiceKey('gemini'),
+    voiceMode: voiceModeOf(config), ...vertexUiState(), vision: visionController.getUiState(), replies: VOICE_ON() ? 'voice' : 'text', tts: tts().id, fishKey: hasVoiceKey('fish'), geminiKey: hasVoiceKey('gemini'),
     fishModel: config.fishModel, fishModels: FISH_CHOICES, fishFree: tts().id === 'fish' && speech.on && speech.model.endsWith('-free'),
     geminiVoice: geminiVoice(), geminiVoices: GEMINI_VOICES, geminiShared: ttsKeys.gemini === 'shared',
     geminiModel: config.geminiModel, geminiModels: GEMINI_CHOICES,
@@ -3089,6 +3130,9 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     addServer({ label: m.label.slice(0, 200), baseUrl: m.baseUrl.slice(0, 500), key: typeof m.key === 'string' ? m.key.trim().slice(0, 1000) : '', images: m.images === true }).catch((e) => console.error('add server', e));
   } else if ((m.type === 'panel_fishkey' || m.type === 'panel_geminikey') && typeof m.key === 'string') voiceKeyLogin({ provider: m.type === 'panel_geminikey' ? 'gemini' : 'fish', given: m.key.slice(0, 1000), note: panelNote }).catch((e) => console.error('voice key', e));
   else if (m.type === 'panel_vertex') { saveVertexSettings(m, panelNote); panel(); }
+  else if (m.type?.startsWith('panel_vision_') || m.type?.startsWith('panel_pip_') || m.type?.startsWith('pip_')) {
+    visionController.handleMessage(m).catch((e) => console.error('vision ui', e));
+  }
   else if (m.type === 'answer') { pending.get(m.id)?.(m.text ?? null); pending.delete(m.id); }
   else if (m.type === 'ui_ready') {
     retired.then((notes) => { if (notes.length) { retired = Promise.resolve([]); say(`${notes.join(' ')} Do it on the Model page in ${PANEL}.`, 'concerned'); } });
@@ -3115,7 +3159,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   else if (m.type === 'live_look') { if (voiceModeOf(config) === 'live') lookAtArea(liveCall, m.area, { prepare: fitImage, read: (f) => fs.readFile(f), remove: (f) => { fs.unlink(f).catch(() => {}); }, quiet: () => { interruptQuietly('live'); speech.stop(); } }).catch((e) => say(problem('screen', e).text, 'concerned')); else if (typeof m.area?.file === 'string') fs.unlink(m.area.file).catch(() => {}); }
   else if (m.type === 'live_hangup') { if (!liveCall.hangUp(m.via === 'esc' ? 'esc' : m.via === 'hide' ? 'hide' : 'tap')) ui({ kind: 'live', state: 'closed' }); }
   else if (m.type === 'live_pcm' && typeof m.data === 'string') liveCall.pcm(m.data);
-  else if (m.type === 'system_sleep') liveCall.hangUp('sleep');
+  else if (m.type === 'system_sleep') { liveCall.hangUp('sleep'); visionController.shutdown('sleep').catch((e) => console.error('vision stop', e)); }
   else if (m.type === 'write_tap') onWriteTap();
   else if (m.type === 'auto_listen') {
     // Still the latest reply, nothing running since, and still switched on: listen once, hands-free.
@@ -3168,10 +3212,11 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   // The app quit (or is restarting for an update): save a reply still running, let the last saves land, never hang.
   if (busy) syncSession();
   liveCall.hangUp('quit');
+  const visionStop = visionController.shutdown('quit').catch((e) => console.error('vision stop', e));
   agents.stopAll();
   mcp.dispose();
   closeSpare();
-  Promise.race([flushWrites(), new Promise((r) => setTimeout(r, 3000))]).finally(() => process.exit(0));
+  Promise.race([Promise.allSettled([flushWrites(), visionStop]), new Promise((r) => setTimeout(r, 3000))]).finally(() => process.exit(0));
 });
 
 // Retired sign-ins (Claude from before Claude Code, the old ChatGPT, Kimi, Grok and Google ones) no longer work:

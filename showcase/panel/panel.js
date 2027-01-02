@@ -925,6 +925,44 @@
         v.wake ? el('div', { className: 'setting' }, el('span', {}, 'Wake word name', el('small', { textContent: `Hey ${v.wakeName || 'Jarvis'}` })),
           link('Change', () => act('wakename'), { k: 'wakename', aria: 'Change the wake word name' })) : null))];
   }
+  // Independent Camera & Screen Vision controls (preserving existing LED-panel theme).
+  function visionStatusLine(src, label) {
+    if (!src) return `${label}: unavailable`;
+    if (src.lastError?.code === 'camera_permission') return 'Permission denied — allow desktop apps in Windows Camera privacy settings.';
+    if (src.lastError?.message) return `Error: ${src.lastError.message}`;
+    if (src.state === 'starting') return 'Starting…';
+    if (src.state === 'stopping') return 'Stopping…';
+    if (src.state === 'running' || src.enabled) {
+      if (label === 'Camera') {
+        const dev = src.deviceName ? `${src.deviceName} · ` : '';
+        return `ON · ${dev}${src.fps ?? 0.5} FPS · ${src.width ?? 640}×${src.height ?? 360}`;
+      }
+      const tgt = src.target === 'front' ? 'Active window' : 'Primary display';
+      return `ON · ${tgt} · ${src.fps ?? 0.5} FPS · max ${src.maxDim ?? 960}px`;
+    }
+    return 'OFF';
+  }
+  function visionPage() {
+    const v = state.vision ?? {
+      camera: { configured: false, enabled: false, state: 'off' },
+      screen: { configured: false, enabled: false, state: 'off', target: 'screen' },
+      pip: { open: false, alwaysOnTop: true },
+    };
+    const cam = v.camera ?? {}, scr = v.screen ?? {}, pip = v.pip ?? {};
+    return [
+      group('Camera vision', 'Independent live webcam feed. Off by default; never records or saves frames.', null,
+        toggle('Camera', visionStatusLine(cam, 'Camera'), Boolean(cam.enabled), () => send({ type: 'panel_vision_camera', on: !cam.enabled }), 'vision-camera'),
+        el('div', { className: 'setting' },
+          el('span', {}, 'Webcam preview (PiP)', el('small', { textContent: pip.open ? 'Floating preview open. Closing PiP stops the camera.' : 'Opens a separate floating camera preview window.' })),
+          el('button', { className: 'px btn mini', type: 'button', 'data-k': 'vision-pip', textContent: pip.open ? 'Close PiP' : 'Open PiP', on: { click: () => send({ type: 'panel_pip_toggle' }) } })),
+        toggle('Always on top', 'Keep the floating webcam preview above other windows.', pip.alwaysOnTop !== false, () => send({ type: 'panel_pip_top', on: !(pip.alwaysOnTop !== false) }), 'vision-pip-top')),
+      group('Screen vision', 'Independent desktop observation. Closing webcam PiP does not stop screen vision.', null,
+        toggle('Screen', visionStatusLine(scr, 'Screen'), Boolean(scr.enabled), () => send({ type: 'panel_vision_screen', on: !scr.enabled, target: scr.target || 'screen' }), 'vision-screen'),
+        picks('Source', [['screen', 'Primary display'], ['front', 'Active window']], scr.target || 'screen', (x) => send({ type: 'panel_vision_screen_target', target: x }), 'vision-screen-target',
+          { screen: 'Observes the primary display (up to 960px, adaptive 0.5 FPS).', front: 'Observes the currently focused window.' })),
+      group('Privacy', 'Both sources default OFF. Observation never grants desktop-control permission, and no recordings or frame archives are stored.', null),
+    ];
+  }
   // The keys that work from anywhere. On Wayland no app may hold its own, so it lists the commands to bind instead.
   const SHORTCUT_LABELS = { summon: 'Show or hide me', snap: 'Ask about an area', list: 'Your list' };
   function shortcutsPage() {
@@ -1188,7 +1226,7 @@
   }
 
   // ---------------------------------------------------------------- render
-  const PANES = { home, memory, abilities: abilitiesPage, model: modelPage, appearance: appearancePage, speaking: speakingPage, listening: listeningPage, shortcuts: shortcutsPage, general: generalPage, secondbrain: secondBrainPage, whatsnew: whatsNewPage };
+  const PANES = { home, memory, abilities: abilitiesPage, model: modelPage, appearance: appearancePage, speaking: speakingPage, listening: listeningPage, vision: visionPage, shortcuts: shortcutsPage, general: generalPage, secondbrain: secondBrainPage, whatsnew: whatsNewPage };
   // focusKey: what to focus after (a data-k, or an element id); otherwise whatever had focus keeps it.
   function render(focusKey, animate = false) {
     if (!state) return;
@@ -1408,6 +1446,11 @@
       name: 'JARVIS', look: 'jarvis', looks: [['jarvis', 'JARVIS'], ['glayos', 'GlayOS'], ['ultren', 'Ultren'], ['sarah', 'Sarah'], ['adrian', 'Adrian'], ['rita', 'Rita X']],
       size: 'default', sizes: [['default', 'Default'], ['small', 'Small'], ['cursor', 'Cursor']],
       voiceMode: new URLSearchParams(location.search).get('voicemode') === 'live' ? 'live' : 'classic',
+      vision: {
+        camera: { configured: true, enabled: false, state: 'off', fps: 0.5, width: 640, height: 360, deviceName: null, lastError: null },
+        screen: { configured: true, enabled: false, state: 'off', target: 'screen', fps: 0.5, maxDim: 960, lastError: null },
+        pip: { open: false, alwaysOnTop: true },
+      },
       liveBackend: new URLSearchParams(location.search).get('livebackend') === 'vertex' ? 'vertex' : 'aistudio',
       vertexProject: '',
       vertexLocation: 'global',

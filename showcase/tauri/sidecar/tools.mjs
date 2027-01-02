@@ -1,6 +1,7 @@
 // The agent's tools: screen capture, reading and working other apps (the "hands" helper), files, commands,
 // web pages and memory. Every file, command, URL and open goes through safety.mjs first.
 import { execFile, spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -17,6 +18,7 @@ import { snoozeTarget, snoozeUntil } from './snooze.mjs';
 import { addJob, getJob, jobsText, removeJob, updateJob } from './jobs.mjs';
 import { deleteSkill, fetchSkills, installSkill, listSkills, readSkill, readSkillFile, saveSkill, screenSkill, skillFiles } from './skills.mjs';
 import { createBoardSnapshot, cropBoardRegion, describeBoard, reconcileBoardPasses, reconstructFen, syncBoardPosition, validateMove } from './chess-board.mjs';
+import { createChessExecutor } from './chess-executor.mjs';
 
 /** Tools slow enough to want a spoken beat first ("One sec."). In a Live call they also don't block it: she says the
  *  beat and stays free (livebrain.mjs). */
@@ -313,7 +315,7 @@ export function createDesktopLane() {
   };
 }
 
-export function createTools({ allowActions, ui, ask, openUrl, onCommitments, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null, cropRunner = undefined }) {
+export function createTools({ allowActions, ui, ask, openUrl, onCommitments, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null, cropRunner = undefined, chessExecutor: injectedChessExecutor = null }) {
   // Relative paths (and run_command) start in workdir: ~/Jarvis for the chat, its own folder for an agent.
   // fileDir: where the file tools' relative paths and run_command start instead, when set (the chat's second brain,
   // secondbrain.mjs), so `grep x _context/…` finds the same notes read_file does. Its read-only folders still hold.
@@ -322,8 +324,11 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
   const where = workdir === HOME ? "the user's home folder" : `its working folder (${workdir})`;
   let axNudged = 0;
   let lastShot = null; // how the latest screenshot's pixels map to screen points (see pointing.mjs)
+  let lastShotId = null; // exact runtime-minted screenshotId for the latest handsShot capture
+  let shotSeq = 0; // monotonic runtime screenshot counter for trusted capture IDs
   let lastRead = null; // { win, controls } from the latest read_window, to catch ids that went stale
   const desktopLane = createDesktopLane(); // serializes computer-control actions so concurrent calls never race
+  const chessExecutor = injectedChessExecutor ?? createChessExecutor({ requireTrustedCaptures: true }); // mandatory Stage C/D legality gate & trusted capture guard
   // Bumped for every new request: what was seen before it may be another page, tab or app by now.
   let turn = 0;
   // Risky clicks the user allowed this request, as "app|kind": one Allow covers that kind in that app until the next request.
@@ -355,11 +360,42 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
       return c;
     };
   }
-  async function hands(...args) {
+  async function handsWithToken(authToken, ...args) {
     if (!HANDS) throw new Error('This needs the Jarvis app.');
+    // Lowest shared desktop-action layer: block raw Chess.com/Lichess board interaction before OS input dispatch.
+    // Only a single-use, exact-coordinate token minted by chessExecutor.executeMove() may dispatch chess board clicks.
+    const acting = args[0] === 'act';
+    if (acting) {
+      let plan = null;
+      try { plan = typeof args[1] === 'string' ? JSON.parse(args[1]) : null; } catch { plan = null; }
+      const authorizedByGate = authToken ? chessExecutor.consumeExecutionToken(plan, authToken) : false;
+      if (plan && !authorizedByGate) {
+        const quick = chessExecutor.checkDesktopActionBypass({ plan, lastRead });
+        if (!quick.allowed) {
+          throw Object.assign(new Error(quick.reason), { code: quick.code });
+        }
+        // Fail-open front window lookup (400 ms) so unrelated desktop interaction never hangs or breaks.
+        const winInfo = await runHands(['front'], { timeout: 400 })
+          .then((fr) => {
+            try { const f = JSON.parse(fr.stdout.trim().split('\n').pop() || '{}'); return f.app || f.title || f.url ? f : null; } catch { return null; }
+          })
+          .catch(() => null);
+        // Only attribute the front window when the plan targets the front window or the same app.
+        const frontMatchesTarget = winInfo && (
+          (!plan.app && plan.window == null)
+          || (plan.app && winInfo.app && String(winInfo.app).toLowerCase().includes(String(plan.app).toLowerCase()))
+          || (plan.window != null && lastRead?.win === plan.window)
+        );
+        if (frontMatchesTarget) {
+          const deep = chessExecutor.checkDesktopActionBypass({ plan, windowInfo: winInfo, lastRead });
+          if (!deep.allowed) {
+            throw Object.assign(new Error(deep.reason), { code: deep.code });
+          }
+        }
+      }
+    }
     // Acting in an app may take the real cursor: meanwhile clicks go through the overlay, even where the Sidekick or
     // its bubble sits on the spot being clicked.
-    const acting = args[0] === 'act';
     if (acting) ui({ kind: 'hands', on: true });
     // While it acts, the Sidekick hops to where each step lands. Only the spot is passed on, never what is typed.
     const onLine = acting ? (line) => {
@@ -384,6 +420,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
     }
     return res;
   }
+  const hands = (...args) => handsWithToken(null, ...args);
   async function readWindow(target = 'front') {
     const t = String(target || 'front');
     const read = () => Promise.all([hands('ui', t === 'front' ? 'front' : `app:${t}`), hands('windows').catch(() => null)]);
@@ -423,9 +460,20 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
     // Another window in front now: act_in_app's "front" is no longer the window read before.
     if (t === 'front' && lastRead && res.window?.id != null && res.window.id !== lastRead.win) lastRead = null;
     lastShot = !size || !bounds ? null : shotFits(area, ...size) ? { ...shotMap(area, ...size, scale), bounds, win: res.window?.id ?? null, turn } : { unmapped: true, turn };
+    const screenshotId = `cap-${++shotSeq}-${randomUUID().slice(0, 8)}`;
+    lastShotId = screenshotId;
+    chessExecutor.recordCapturedScreenshot({
+      screenshotId,
+      capturedAt: Date.now(),
+      target: spec,
+      windowId: res.window?.id ?? null,
+      bounds: bounds ?? null,
+      pixels: size ?? null,
+      shotMap: lastShot && !lastShot.unmapped ? lastShot : null,
+    });
     const what = res.window ? `the ${res.window.app} window${res.window.title ? ` "${res.window.title}"` : ''}` : 'the whole screen';
     const dims = lastShot?.unmapped ? ` (it doesn't line up with the window on screen, so don't point or click by its pixels; use visible words)` : size ? shotUnits(...size, scale) : '';
-    return { content: [{ type: 'text', text: `Screenshot of ${what}${dims}.\n${DESKTOP_SCREENSHOT_TAG}` }, await imageBlock(file, 'image/jpeg')] };
+    return { content: [{ type: 'text', text: `Screenshot of ${what}${dims}. [screenshotId: ${screenshotId}]\n${DESKTOP_SCREENSHOT_TAG}` }, await imageBlock(file, 'image/jpeg')] };
   }
   // target: "screen", "front" (the window you're working in), an app name ("browser", "Safari", "Figma"),
   // or "window:<id>" from list_windows. Apps that are open but hidden or minimised are brought forward.
@@ -1344,6 +1392,16 @@ A drawing stays until the user clears it or the window changes; your next drawin
             currentScreenshotId: args.currentScreenshotId ?? null,
             ...(args.maxAgeMs != null ? { maxAgeMs: args.maxAgeMs } : {}),
           });
+          if (r.ok) {
+            chessExecutor.setBoardSnapshot(r.board, {
+              frameId: r.board.screenshotId,
+              currentScreenshotId: args.currentScreenshotId ?? null,
+              ...(args.maxAgeMs != null ? { maxAgeMs: args.maxAgeMs } : {}),
+            });
+          } else {
+            // Never clear unverifiedLatch on a failed reconciliation!
+            chessExecutor.invalidateAuthorization();
+          }
           return JSON.stringify({
             ok: r.ok,
             disagreements: r.disagreements,
@@ -1381,6 +1439,110 @@ A drawing stays until the user clears it or the window changes; your next drawin
           ...(args.maxAgeMs != null ? { maxAgeMs: args.maxAgeMs } : {}),
         }));
       },
+    },
+    {
+      name: 'chess_propose_move',
+      description: 'Read-only mandatory chess move validator backed by chess.js. Call BEFORE recommending any chess move. Accepts UCI (e.g. "e2e4", "e7e8q"), SAN (e.g. "Nf3", "O-O"), or explicit from/to. Validates legality only (no Stockfish/engine quality evaluation) against the authoritative 64-square board or supplied board/passes.',
+      parameters: z.object({
+        move: z.string().optional(),
+        from: z.string().optional(),
+        to: z.string().optional(),
+        promotion: z.enum(['q', 'r', 'b', 'n']).optional(),
+        board: z.record(z.string(), z.unknown()).optional(),
+        pass1: z.record(z.string(), z.unknown()).optional(),
+        pass2: z.record(z.string(), z.unknown()).optional(),
+        pass3: z.record(z.string(), z.unknown()).optional(),
+        frameId: z.string().optional(),
+        currentScreenshotId: z.string().optional(),
+        maxAgeMs: z.number().optional(),
+      }),
+      execute: async (args) => JSON.stringify(chessExecutor.proposeMove(args)),
+    },
+    {
+      name: 'chess_execute_move',
+      description: 'Execute one validated Chess.com/Lichess bot-game move through the mandatory chess.js legality gate, DesktopLane serialization, promotion dialog validation, and trusted fresh post-move screenshot verification. Never accepts fabricated/unverified postMoveBoard screenshotIds. Returns MOVE_VERIFIED, MOVE_FAILED, VERIFICATION_UNAVAILABLE, or MANUAL_INTERVENTION_REQUIRED. Never blindly retries.',
+      parameters: z.object({
+        move: z.string().optional(),
+        from: z.string().optional(),
+        to: z.string().optional(),
+        promotion: z.enum(['q', 'r', 'b', 'n']).optional(),
+        opponentType: z.enum(['bot', 'human', 'unknown']),
+        userAuthorizedMove: z.boolean(),
+        frameId: z.string().optional(),
+        currentScreenshotId: z.string().optional(),
+        maxAgeMs: z.number().optional(),
+        boundsSpace: z.enum(['screen_points', 'image_pixels', 'norm1000']).optional(),
+        windowBounds: z.object({ x: z.number(), y: z.number(), w: z.number(), h: z.number() }).optional(),
+        promotionOption: z.object({ x: z.number(), y: z.number(), w: z.number(), h: z.number() }).optional(),
+        promotionBoundsSpace: z.enum(['screen_points', 'image_pixels', 'norm1000']).optional(),
+        promotionScreenshotId: z.string().optional(),
+        postMoveBoard: z.record(z.string(), z.unknown()).optional(),
+        postMoveFrameId: z.string().optional(),
+        requireMoveHistory: z.boolean().optional(),
+      }),
+      executionMode: 'sequential',
+      execute: async (args, ctx) => JSON.stringify(await chessExecutor.executeMove(
+        {
+          ...args,
+          shotMap: lastShot && !lastShot.unmapped ? lastShot : null,
+          ...(lastShot?.win != null ? { windowId: lastShot.win } : {}),
+        },
+        {
+          acquireLane: (label, signal) => desktopLane.acquire(label, signal),
+          dispatchClickPlan: ({ plan, authToken }) => handsWithToken(authToken, 'act', JSON.stringify(plan)),
+          observePostMove: async () => {
+            if (!HANDS) return { unavailable: true, reason: 'Screen capture helper (hands-win) is unavailable for post-move verification.' };
+            const postFile = path.join(os.tmpdir(), `sidekick-post-${Date.now()}-${randomUUID().slice(0, 6)}.jpg`);
+            try {
+              const target = lastShot?.win != null ? `window:${lastShot.win}` : 'front';
+              await handsShot(postFile, target);
+              // Honest boundary: hands-win captured a fresh screenshot, but Node.js does not run local 64-square CV.
+              return {
+                unavailable: true,
+                capturedScreenshotId: lastShotId,
+                reason: 'Fresh post-move screenshot captured, awaiting full 64-square inspection and chess_recover_move verification.',
+              };
+            } catch (err) {
+              return { unavailable: true, reason: `Post-move screenshot capture failed: ${err?.message || String(err)}` };
+            } finally {
+              fs.unlink(postFile).catch(() => {});
+            }
+          },
+          signal: ctx?.signal ?? null,
+          requireMoveHistory: args.requireMoveHistory !== false,
+        },
+      )),
+    },
+    {
+      name: 'chess_recover_move',
+      description: 'Safely recover from an unverified move latch after MOVE_FAILED or VERIFICATION_UNAVAILABLE using a fresh runtime-captured screenshot and full 64-square board observation. Clears the latch ONLY if the board unambiguously matches either the landed pending move (MOVE_VERIFIED) or the exact unchanged pre-move position (MOVE_FAILED, no auto-retry). Keeps latch active on stale, ambiguous, or unexpected states.',
+      parameters: z.object({
+        board: z.record(z.string(), z.unknown()).optional(),
+        pass1: z.record(z.string(), z.unknown()).optional(),
+        pass2: z.record(z.string(), z.unknown()).optional(),
+        pass3: z.record(z.string(), z.unknown()).optional(),
+        frameId: z.string().optional(),
+        maxAgeMs: z.number().optional(),
+        requireMoveHistory: z.boolean().optional(),
+      }),
+      executionMode: 'sequential',
+      execute: async (args) => JSON.stringify(chessExecutor.recoverLatch(args)),
+    },
+    {
+      name: 'chess_sync_opponent',
+      description: 'Synchronize a single legal opponent move by comparing a fresh 64-square board snapshot against the last authoritative position. Detects normal moves, captures, castling, en passant, and promotion. Rejects stale frames, ambiguous matches, and illegal or multi-move diffs.',
+      parameters: z.object({
+        nextBoard: z.record(z.string(), z.unknown()),
+        frameId: z.string().optional(),
+        currentScreenshotId: z.string().optional(),
+        maxAgeMs: z.number().optional(),
+      }),
+      executionMode: 'sequential',
+      execute: async (args) => JSON.stringify(chessExecutor.syncOpponentMove(args.nextBoard, {
+        frameId: args.frameId ?? null,
+        currentScreenshotId: args.currentScreenshotId ?? null,
+        ...(args.maxAgeMs != null ? { maxAgeMs: args.maxAgeMs } : {}),
+      })),
     },
     ...(HANDS ? [{
       name: 'chess_crop_board',
@@ -1450,5 +1612,5 @@ A drawing stays until the user clears it or the window changes; your next drawin
     const b = r?.window?.bounds;
     return Array.isArray(b) && b.length === 4 && b.every(Number.isFinite) ? b : null;
   }
-  return { tools, hands, whereNow, frontNow, frontBounds, ink: inkEvents, nextTurn: () => ++turn };
+  return { tools, hands, whereNow, frontNow, frontBounds, ink: inkEvents, nextTurn: () => ++turn, chessExecutor };
 }

@@ -195,20 +195,63 @@ export function isBoardStale(board, { now = Date.now(), currentScreenshotId = nu
   return { stale: false, reason: '' };
 }
 
-/** Check move-history ply parity against sideToMove. */
-export function checkMoveHistoryConsistency(moveHistory, sideToMove) {
-  if (!Array.isArray(moveHistory) || !moveHistory.length || !sideToMove) {
-    return { ok: true, expectedSide: null, reason: '' };
+/**
+ * Check move-history consistency against sideToMove (ply parity) and, when an explicit
+ * `anchorFen` is provided, replay every SAN/UCI move deterministically through chess.js.
+ * Never claims full SAN replay verification when no anchor FEN is available.
+ */
+export function checkMoveHistoryConsistency(moveHistory, sideToMove, opts = {}) {
+  if (!Array.isArray(moveHistory) || !moveHistory.length) {
+    return { ok: true, expectedSide: null, replayed: false, reason: '' };
+  }
+  const anchorFen = opts?.anchorFen;
+  if (typeof anchorFen === 'string' && anchorFen.trim()) {
+    let chess;
+    try {
+      chess = new Chess(anchorFen.trim());
+    } catch (err) {
+      return { ok: false, expectedSide: null, replayed: false, reason: `Invalid anchor FEN for move history replay: ${err?.message || String(err)}` };
+    }
+    for (let i = 0; i < moveHistory.length; i++) {
+      const raw = String(moveHistory[i] ?? '').trim().replace(/^\d+\.+\s*/, '');
+      if (!raw) continue;
+      let played = null;
+      try { played = chess.move(raw); } catch { played = null; }
+      if (!played) {
+        return {
+          ok: false,
+          expectedSide: chess.turn(),
+          replayed: true,
+          failedIndex: i,
+          failedMove: raw,
+          reason: `Move history token "${raw}" at index ${i} is illegal from the anchor position.`,
+        };
+      }
+    }
+    const expectedSide = chess.turn();
+    if (sideToMove && expectedSide !== sideToMove) {
+      return {
+        ok: false,
+        expectedSide,
+        replayed: true,
+        reason: `Replayed move history leaves ${expectedSide === 'w' ? 'White' : 'Black'} to move, but board reports ${sideToMove === 'w' ? 'White' : 'Black'}.`,
+      };
+    }
+    return { ok: true, expectedSide, replayed: true, reason: '' };
+  }
+  if (!sideToMove) {
+    return { ok: true, expectedSide: null, replayed: false, reason: '' };
   }
   const expectedSide = moveHistory.length % 2 === 0 ? 'w' : 'b';
   if (expectedSide !== sideToMove) {
     return {
       ok: false,
       expectedSide,
+      replayed: false,
       reason: `Move history has ${moveHistory.length} half-move(s) (expected ${expectedSide === 'w' ? 'White' : 'Black'} to move), but board reports ${sideToMove === 'w' ? 'White' : 'Black'}.`,
     };
   }
-  return { ok: true, expectedSide, reason: '' };
+  return { ok: true, expectedSide, replayed: false, reason: '' };
 }
 
 /**

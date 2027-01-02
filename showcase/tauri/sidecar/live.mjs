@@ -171,6 +171,7 @@ export function createLive({ emit, key, vertex, model = DEFAULT_LIVE_MODEL, voic
       if (g !== gen || stopped) { try { s.close(); } catch {} return; }
       session = s; ready = true;
       setState('listening');
+      if (resuming) emit({ type: 'resumed' });
     } catch (err) {
       if (g !== gen || stopped) return;
       const safe = vOpt ? sanitizeVertexError(err) : err;
