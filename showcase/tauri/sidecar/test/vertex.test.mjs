@@ -629,7 +629,19 @@ const collect = async (stream) => {
   assert.match(side, /m\.type === 'ob_livebackend'\) \{ switchLiveBackend\(m\.backend\); obState\(\); \}/);
   assert.match(side, /m\.type === 'ob_vertex'\)/);
   assert.match(side, /if \(saved\) obState\(\);\r?\n    if \(result\) ob\(result\);/);
-  assert.match(side, /voiceMode: voiceModeOf\(config\), \.\.\.vertexUiState\(\), replies:/);
+  const psMarker = 'function panelState() {';
+  const psStart = side.indexOf(psMarker);
+  assert.ok(psStart >= 0, 'panelState function found');
+  let psDepth = 1, psEnd = psStart + psMarker.length;
+  for (; psEnd < side.length && psDepth > 0; psEnd++) {
+    if (side[psEnd] === '{') psDepth++;
+    else if (side[psEnd] === '}') psDepth--;
+  }
+  assert.equal(psDepth, 0, 'panelState closing brace found');
+  const panelObj = side.slice(psStart, psEnd);
+  assert.match(panelObj, /(?:^|[,{])\s*voiceMode:\s*voiceModeOf\(config\)\s*,/m, 'panelState includes voiceMode');
+  assert.match(panelObj, /(?:^|[,{])\s*\.\.\.vertexUiState\(\)\s*,/m, 'panelState spreads vertexUiState()');
+  assert.match(panelObj, /(?:^|[,{])\s*replies:\s*/m, 'panelState includes replies');
   assert.match(side, /voiceMode: voiceModeOf\(config\), \.\.\.vertexUiState\(\), \/\/ the step-2 pick/);
   const panel = fs.readFileSync(new URL('../../../panel/panel.js', import.meta.url), 'utf8');
   assert.match(panel, /picks\('Live backend'/);
