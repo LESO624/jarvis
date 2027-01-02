@@ -367,7 +367,9 @@ const setup = ({ tools = [], key = 'k', answer = null, newTurn, now } = {}) => {
   const menuBranch = src.slice(src.indexOf('function switchVoiceMode(mode)'), src.indexOf('function switchVoiceMode(mode)') + 400);
   assert.match(menuBranch, /liveCall\.hangUp\('switch'\)[^]*saveConfig\(\)/, 'hangs up before saving the new mode');
   assert.match(menuBranch, /voiceConfig\(\)/);
-  assert.match(src, /m\.type === 'system_sleep'\) liveCall\.hangUp\('sleep'\)/);
+  const sleepMatch = src.match(/m\.type === 'system_sleep'\)\s*([\s\S]*?)(?=\r?\n\s*(?:else\b|\}\)))/);
+  assert.ok(sleepMatch, 'system_sleep handler exists');
+  assert.match(sleepMatch[1], /liveCall\.hangUp\('sleep'\)/, 'system_sleep hangs up Live call');
   assert.match(src, /\.on\('close', \(\) => \{[^]{0,200}liveCall\.hangUp\('quit'\)/);
   assert.match(src, /type: 'voice_config',[^\n]*live: voiceModeOf\(config\) === 'live'/);
   assert.match(src, /m\.type === 'live_toggle'\) \{ if \(voiceModeOf\(config\) === 'live'\)/, 'a tap only calls in Live mode');
@@ -402,7 +404,18 @@ const setup = ({ tools = [], key = 'k', answer = null, newTurn, now } = {}) => {
   // One path starts a request in both modes: Classic per message, Live per turn of theirs in the call.
   assert.match(src, /const startRequest = \(\) => \(requestNo = nextTurn\(\)\);/);
   assert.match(src, /const turn = startRequest\(\);/, 'Classic starts its request through it');
-  assert.match(src.slice(src.indexOf('const liveCall = createLiveCall(')), /^[^]{0,900}newTurn: startRequest,/, 'Live starts each turn through it');
+  const liveMarker = 'const liveCall = createLiveCall({';
+  const liveStart = src.indexOf(liveMarker);
+  assert.ok(liveStart >= 0, 'createLiveCall config block found');
+  let depth = 1, i = liveStart + liveMarker.length;
+  for (; i < src.length && depth > 0; i++) {
+    if (src[i] === '{') depth++;
+    else if (src[i] === '}') depth--;
+  }
+  assert.equal(depth, 0, 'createLiveCall closing brace found');
+  assert.equal(src.slice(i, i + 2), ');', 'createLiveCall block ends with });');
+  const liveBlock = src.slice(liveStart, i + 2);
+  assert.match(liveBlock, /(?:^|[,{])\s*newTurn:\s*startRequest\s*(?=[,}])/m, 'Live starts each turn through it');
 }
 
 { // "Hey Jarvis" right after a hang-up doesn't open a new call while her last words may still be coming out of the
